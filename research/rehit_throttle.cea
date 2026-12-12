@@ -1,0 +1,207 @@
+{ Ys VIII high-FPS fix, EXPERIMENT v2: one hit per hitbox per monster.
+  Build: Steam ys8.exe 1.0.0.1, SHA-256 C1646BB4...D687 (assert below checks the bytes).
+
+  Hook: ys8.exe+2E0EAC  call ys8.exe+214270   (hit confirmed -> apply damage)
+        rbx = r9 = hit record, [rbx+0x18] = hitbox object, r14 = rdx = target hurtbox.
+        root = [target+0x8B0] if non-zero (multi-part monster: part -> body), else target.
+  Findings behind the rule (see WORKLOG): at 60 FPS each hitbox object lands one hit and goes away.
+  Above 60 some stay alive and hit every frame for 100-330 ms. The game reuses hitbox addresses
+  only after >= 117 ms. A stuck hitbox retries every frame (<= 33 ms even at 30 FPS).
+  Rule per (hitbox, root):
+    - first hit: allowed (3)
+    - this hitbox hasn't tried this monster for > 60 ms (address reused = new hitbox): allowed (1)
+    - within 0.5 ms of the last allowed hit (same frame, e.g. body + part): allowed (2)
+    - otherwise held back (0): returns 0 = "didn't hit". The game keeps trying and stays held back.
+  Every attempt refreshes the idle timer. Table collisions fail open (treated as new).
+  Counters: rh_allowed, rh_blocked. Decision ring: rh_ring (4096 x 0x30), rh_ring_idx, rh_freq.
+  Ring entry: qpc, hitbox, target, [rec+0], decision, root.   Disable = original bytes restored. }
+
+[ENABLE]
+assert("ys8.exe"+2E0EAC, E8 BF 33 F3 FF)
+alloc(rhfix,0x34000,"ys8.exe"+2E0EAC)
+label(rh_code)
+label(rh_init_done)
+label(rh_have_root)
+label(rh_new)
+label(rh_allow_upd)
+label(rh_log)
+label(rh_allow)
+label(rh_block)
+label(rh_freq)
+label(rh_idle)
+label(rh_same)
+label(rh_allowed)
+label(rh_blocked)
+label(rh_ring_idx)
+label(rh_table)
+label(rh_ring)
+registersymbol(rh_ring)
+registersymbol(rh_ring_idx)
+registersymbol(rh_freq)
+registersymbol(rh_allowed)
+registersymbol(rh_blocked)
+
+rhfix:
+rh_freq:
+  dq 0
+rh_idle:
+  dq 0
+rh_same:
+  dq 0
+rh_allowed:
+  dq 0
+rh_blocked:
+  dq 0
+rh_ring_idx:
+  dq 0
+
+rh_code:
+  push rax
+  push rcx
+  push rdx
+  push r8
+  push r9
+  push r10
+  push r11
+  sub rsp,0x68                      // 7 pushes + 0x68 keeps rsp 16-byte aligned for the calls
+  movdqu [rsp+0x20],xmm0
+  movdqu [rsp+0x30],xmm1
+  movdqu [rsp+0x40],xmm2
+  movdqu [rsp+0x50],xmm3
+
+  cmp qword ptr [rh_freq],0
+  jne rh_init_done
+  lea rcx,[rh_freq]
+  call kernel32.QueryPerformanceFrequency
+  mov rax,[rh_freq]
+  imul rax,rax,3
+  xor edx,edx
+  mov rcx,#50
+  div rcx
+  mov [rh_idle],rax                 // 60 ms = freq*3/50
+  mov rax,[rh_freq]
+  xor edx,edx
+  mov rcx,#2000
+  div rcx
+  mov [rh_same],rax                 // 0.5 ms
+rh_init_done:
+  lea rcx,[rsp+0x60]
+  call kernel32.QueryPerformanceCounter
+  mov r8,[rsp+0x60]                 // now
+  mov r9,[rbx+0x18]                 // hitbox object
+  mov r10,[r14+0x8B0]               // root monster (body of a multi-part enemy)
+  test r10,r10
+  jne rh_have_root
+  mov r10,r14
+rh_have_root:
+
+  mov rax,r9                        // slot = hash(hitbox, root) & 0xFF, 32 bytes each
+  xor rax,r10
+  shr rax,4
+  mov rcx,rax
+  shr rcx,8
+  xor rax,rcx
+  and eax,0xFF
+  shl rax,5
+  lea r11,[rh_table]
+  add r11,rax                       // entry: hitbox, root, t_last_attempt, t_last_allowed
+
+  cmp [r11],r9
+  jne rh_new
+  cmp [r11+0x8],r10
+  jne rh_new
+
+  mov rax,r8                        // idle long enough -> reused address = new hitbox
+  sub rax,[r11+0x10]
+  mov [r11+0x10],r8
+  mov edx,1
+  cmp rax,[rh_idle]
+  ja rh_allow_upd
+
+  mov rax,r8                        // same frame as the last allowed hit?
+  sub rax,[r11+0x18]
+  mov edx,2
+  cmp rax,[rh_same]
+  jb rh_log
+  xor edx,edx                       // repeat hit from a stuck hitbox: hold back
+  jmp rh_log
+
+rh_new:
+  mov [r11],r9
+  mov [r11+0x8],r10
+  mov [r11+0x10],r8
+  mov edx,3
+rh_allow_upd:
+  mov [r11+0x18],r8
+
+rh_log:                             // ring of 4096 x 0x30: qpc, hitbox, target, [rec+0], decision, root
+  mov eax,1
+  lock xadd [rh_ring_idx],rax
+  and eax,0xFFF
+  imul eax,eax,0x30
+  lea rcx,[rh_ring]
+  add rcx,rax
+  mov [rcx],r8
+  mov [rcx+0x8],r9
+  mov [rcx+0x10],r14
+  mov rax,[rbx]
+  mov [rcx+0x18],rax
+  mov [rcx+0x20],rdx
+  mov [rcx+0x28],r10
+  test edx,edx
+  je rh_block
+
+rh_allow:
+  lock inc qword ptr [rh_allowed]
+  movdqu xmm0,[rsp+0x20]
+  movdqu xmm1,[rsp+0x30]
+  movdqu xmm2,[rsp+0x40]
+  movdqu xmm3,[rsp+0x50]
+  add rsp,0x68
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdx
+  pop rcx
+  pop rax
+  call "ys8.exe"+214270
+  jmp "ys8.exe"+2E0EB1
+
+rh_block:
+  lock inc qword ptr [rh_blocked]
+  movdqu xmm0,[rsp+0x20]
+  movdqu xmm1,[rsp+0x30]
+  movdqu xmm2,[rsp+0x40]
+  movdqu xmm3,[rsp+0x50]
+  add rsp,0x68
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdx
+  pop rcx
+  pop rax
+  xor eax,eax                       // "no hit"
+  jmp "ys8.exe"+2E0EB1
+
+align 10
+rh_table:
+  db 00
+  // 256 entries x 32 bytes follow (alloc'd memory is zeroed)
+rhfix+0x3000:
+rh_ring:
+  db 00
+
+"ys8.exe"+2E0EAC:
+  jmp rh_code
+
+[DISABLE]
+"ys8.exe"+2E0EAC:
+  db E8 BF 33 F3 FF                 // call ys8.exe+214270
+unregistersymbol(rh_allowed)
+unregistersymbol(rh_blocked)
+unregistersymbol(rh_ring)
+unregistersymbol(rh_ring_idx)
+unregistersymbol(rh_freq)
+dealloc(rhfix)

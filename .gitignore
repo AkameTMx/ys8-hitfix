@@ -1,0 +1,7 @@
+build/
+dist/
+*.zip
+*.log
+*.csv
+*_stacks.txt
+__pycache__/

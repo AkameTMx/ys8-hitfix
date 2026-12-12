@@ -1,0 +1,173 @@
+# ys8-hitfix
+
+A small, removable fix for the **high-frame-rate damage bug** in the PC version of
+*Ys VIII: Lacrimosa of DANA*.
+
+Above 60 FPS, attacks (Adol's **Tornado Sword** is the best-known case) sometimes produce a sudden **burst
+of damage numbers** that can wipe out a boss in a moment. The bug has been around since the January 2020
+update that made high frame rates practical, and it was never patched. The usual workaround is capping
+the game at 60 FPS.
+
+With this fix you can play at any frame rate and get the same combat results as at 60 FPS.
+
+---
+
+## Contents
+- [What the bug is](#what-the-bug-is)
+- [What the fix does](#what-the-fix-does)
+- [Download and install](#download-and-install)
+- [Uninstall](#uninstall)
+- [Settings](#settings)
+- [Supported versions](#supported-versions)
+- [Compatibility](#compatibility)
+- [FAQ](#faq)
+- [Building from source](#building-from-source)
+- [Further documentation](#further-documentation)
+- [License and disclaimer](#license-and-disclaimer)
+- [AI assistance](#ai-assistance)
+
+---
+
+## What the bug is
+
+Every attack in the game creates short-lived **hitbox** objects. At 60 FPS each hitbox lands **one hit**
+on a monster and then goes away; multi-hit skills like Tornado Sword create a new hitbox for each of their hits.
+
+Above 60 FPS, some hitboxes **aren't removed after their hit**. For a fraction of a second they
+keep connecting **on every rendered frame**. At high frame rates that's dozens to hundreds of extra
+hits, often spread across several parts of a large monster. The more frames per second, the more extra
+hits, which is why the burst is worst on high-refresh monitors and with an uncapped frame rate.
+
+The bug was characterised by logging every change to an enemy's HP at different frame rates and
+tracing which game code each hit came from. See [docs/TECHNICAL.md](docs/TECHNICAL.md).
+
+## What the fix does
+
+The fix is a single `dinput8.dll` that the game loads from its own folder. It passes all DirectInput
+(controller/keyboard) calls straight through to the real Windows `dinput8.dll`. When the game starts it:
+
+1. **Checks the game executable** against the one supported build and does nothing if it doesn't match.
+2. **Finds the point where a confirmed hit is passed to the game's damage routine**, by byte pattern.
+3. **Restores the 60 FPS rule** there: each hitbox can hit each monster once. A repeat hit from a hitbox
+   that has already hit is reported to the game as a miss.
+
+Exceptions, both matching 60 FPS behaviour:
+- Hits landing in the **same frame** are still allowed, e.g. the body and a part of a large enemy.
+- A **new** hitbox is never held back, even if the game reuses an old hitbox's memory address.
+
+At 60 FPS the fix leaves combat unchanged. Above 60 FPS it removes the bursts, and per-hit damage and
+hit timing match 60 FPS.
+
+No game files are changed on disk. Everything happens in memory while the game runs.
+
+## Download and install
+
+1. Download `ys8-hitfix-<version>.zip` from the **Releases** page.
+2. Close the game.
+3. Extract `dinput8.dll` and `ys8_hitfix.ini` into the game folder, next to `ys8.exe`.
+   On Steam: right-click the game > **Manage** > **Browse local files**.
+4. Start the game.
+
+To check that it's working, open `ys8_hitfix.log`, which is created next to the DLL. It should contain:
+
+```
+... ys8.exe build recognised (Steam 1.0.0.1)
+... fix applied: hook at ys8.exe+..., damage handler ys8.exe+...
+```
+
+During play, a line `held repeat hits from stuck hitbox ...` appears each time the fix stops a burst.
+A summary line is added when the game exits.
+
+## Uninstall
+
+Close the game and delete `dinput8.dll`, `ys8_hitfix.ini` and `ys8_hitfix.log` from the game folder.
+That's all; nothing else is touched.
+
+## Settings
+
+`ys8_hitfix.ini` (optional; defaults are used if it's missing):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `1` | `0` = the DLL only passes DirectInput through and the game runs unmodified |
+| `LogToFile` | `1` | write `ys8_hitfix.log` (startup checks, stopped bursts, totals at exit) |
+| `CheckExeHash` | `1` | refuse to patch anything but the supported `ys8.exe`. Keep this at `1` |
+| `IdleMs` | `60` | a hitbox that hasn't tried to hit a monster for this long counts as a new hitbox |
+| `SameFrameUs` | `500` | hits closer together than this (microseconds) count as the same frame |
+
+You shouldn't need to change `IdleMs` or `SameFrameUs`; see [docs/TECHNICAL.md](docs/TECHNICAL.md)
+for what they do.
+
+## Supported versions
+
+| Store | Executable | Status |
+|---|---|---|
+| Steam | `ys8.exe` 1.0.0.1 (64-bit, January 2020 update and later), SHA-256 `C1646BB4F552E828616AB09E383A3DE5B86F8B7564C938A0A76C52565CC1D687` | supported |
+| GOG | — | not tested; the fix will log "unknown build" and do nothing |
+
+To check your build, compare the SHA-256 of your `ys8.exe` (PowerShell: `Get-FileHash ys8.exe`).
+If you have another build and want it supported, open an issue with its hash.
+
+## Compatibility
+
+- **Special K, ReShade and other graphics mods:** these work on the rendering side and don't touch the
+  game's combat code, so they shouldn't conflict. The only catch is the **file name**: only one file in
+  the game folder can be called `dinput8.dll`. If another mod wants that name, install it under a
+  different name (for Special K use global injection, or a local `dxgi.dll` / `d3d11.dll`).
+- **Cheat Engine tables** that patch the same spot (ys8.exe+2E0EAC) will conflict. Tables that only read
+  memory, or patch other code, are fine.
+- **Co-op mode** (`--coop`): not specifically tested.
+
+## FAQ
+
+**Does this change the game's balance?**
+No. It enforces the rule the game already follows at 60 FPS. At 60 FPS the fix holds back nothing.
+
+**Will a skill now do less damage than intended?**
+Only the duplicate hits from stuck hitboxes are removed. Every hitbox still lands its hit, and
+multi-hit skills still land all of their hits, because each of those hits is its own hitbox.
+
+**Is it safe for saves?**
+The fix doesn't read or write save data. As with any mod, backing up your saves first is a good idea.
+
+**Do I still need to cap the frame rate?**
+Not for this bug. Cap or V-Sync as you like for smoothness.
+
+**It says "unknown build" in the log.**
+Your `ys8.exe` differs from the supported one. The fix deliberately does nothing in that case.
+
+## Building from source
+
+The fix is one C file with no dependencies beyond Windows itself.
+
+- **Windows:** extract an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) release
+  (`*-ucrt-x86_64.zip`), then run `build.cmd C:\path\to\llvm-mingw`.
+- **Linux / macOS / MSYS2 / WSL:** install a MinGW-w64 cross compiler, then run `./build.sh`.
+
+Output: `build/dinput8.dll` and `build/ys8_hitfix.ini`. Details in [docs/BUILDING.md](docs/BUILDING.md).
+
+## Further documentation
+
+- [docs/TECHNICAL.md](docs/TECHNICAL.md): how the bug was found, the root cause, and exactly how the
+  fix works (hook site, byte patterns, decision rule).
+- [docs/BUILDING.md](docs/BUILDING.md): toolchains, build options, making a release.
+- [docs/TESTING.md](docs/TESTING.md): how to measure the bug and verify the fix yourself.
+- [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md): detailed findings, offsets, call chain and pitfalls, for
+  anyone continuing the investigation.
+- [research/](research/): the Cheat Engine and Python tools used during the investigation.
+
+## License and disclaimer
+
+The source code in this repository is released under the [MIT License](LICENSE).
+
+This is an unofficial fan fix. It isn't affiliated with or endorsed by Nihon Falcom, NIS America or
+PH3 Games. *Ys VIII: Lacrimosa of DANA* and related names are trademarks of their respective owners.
+The repository contains no game code, data or assets. You need your own copy of the game.
+
+## AI assistance
+
+**This patch was made with AI assistance.** The investigation, the analysis tools, the fix's source code
+and this documentation were produced with the help of an AI coding assistant (Anthropic's Claude, via
+Claude Code). A human directed the work, played every test run in the actual game, and checked the
+results. The fix was verified in-game, but review the code yourself if you want to be sure of what it
+does. Issues and corrections are welcome.
