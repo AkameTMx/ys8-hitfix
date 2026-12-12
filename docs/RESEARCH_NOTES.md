@@ -15,6 +15,7 @@ PE32+, not packed; the code on disk matches memory). `ys8.exe` imports one funct
 | exact damage per hit, timestamps | `ys8_hplog.lua`: hardware write breakpoint on enemy HP |
 | which code path delivered a hit | `ys8_hplog.lua` with `DUMP_STACKS = true`, then `unwind.py <stacks.txt> --summary` |
 | read game code | `dis.py func/at/callers/xref` (capstone; set `YS8_EXE`) |
+| every decision of the installed DLL | set `Diagnostics=1` in `ys8_hitfix.ini` → `ys8_hitfix_diag.csv` (t_us, thread, kind N/R/S/H/M, hitbox, root, target, attack, damage-handler result); F8 writes an `M` marker |
 | test a candidate fix live | write it as a CE auto-assembler script (see `rehit_throttle.cea`: hook, counters, decision ring) |
 | compare runs | `analyze_logs.py` |
 
@@ -90,8 +91,14 @@ the same frame).
   Tornado Sword ticks (~330 ms apart, ~9–10 per cast) and per-hit damage were the same at every frame rate.
 - **Rejected:** a 60 Hz rate limit per (hitbox, hurtbox). It reduced the bursts but didn't remove them,
   because stuck hitboxes hit several parts in parallel and live for many frames.
-- **Adopted:** one hit per (hitbox, root monster), with same-frame (0.5 ms) and address-reuse (60 ms
-  idle) exceptions. Held back nothing at 60 FPS; uncapped, the hit mix matched 60 FPS.
+- **1.0.0:** one hit per (hitbox, root monster), with same-frame (0.5 ms) and address-reuse (60 ms
+  idle) exceptions. Removed the big bursts, but small ones (~4 hits) remained.
+- **1.1.0 (current):** same-frame exception removed. Diagnostics showed that above 60 FPS a stuck
+  hitbox's first frame often hits 3–4 targets (body + parts, one sometimes twice): same-frame hits
+  were ~45% of landed hits uncapped vs 1 in a minute at 60 FPS. With the strict rule, landed hits per
+  hitbox (~0.92), hits per Tornado Sword tick (~1.05, doubles = two overlapping casts, 4–5% of ticks at
+  both rates) and the densest 50 ms window matched between uncapped and 60. All threads: one (the
+  collision update runs on a single thread). Address reuse (`R`) gaps were seconds long in practice.
 
 ## Open questions / next steps
 

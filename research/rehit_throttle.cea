@@ -1,4 +1,6 @@
 { Ys VIII high-FPS fix, EXPERIMENT v2: one hit per hitbox per monster.
+  Matches DLL 1.1.0: the same-frame window (rule (2), 0.5 ms in 1.0.0) is set to 0, i.e. disabled.
+  To get the 1.0.0 behaviour back, restore the "mov [rh_same],rax" line marked below.
   Build: Steam ys8.exe 1.0.0.1, SHA-256 C1646BB4...D687 (assert below checks the bytes).
 
   Hook: ys8.exe+2E0EAC  call ys8.exe+214270   (hit confirmed -> apply damage)
@@ -10,7 +12,7 @@
   Rule per (hitbox, root):
     - first hit: allowed (3)
     - this hitbox hasn't tried this monster for > 60 ms (address reused = new hitbox): allowed (1)
-    - within 0.5 ms of the last allowed hit (same frame, e.g. body + part): allowed (2)
+    - (1.0.0 only) within 0.5 ms of the last allowed hit (same frame): allowed (2)
     - otherwise held back (0): returns 0 = "didn't hit". The game keeps trying and stays held back.
   Every attempt refreshes the idle timer. Table collisions fail open (treated as new).
   Counters: rh_allowed, rh_blocked. Decision ring: rh_ring (4096 x 0x30), rh_ring_idx, rh_freq.
@@ -83,7 +85,7 @@ rh_code:
   xor edx,edx
   mov rcx,#2000
   div rcx
-  mov [rh_same],rax                 // 0.5 ms
+  mov qword ptr [rh_same],0         // 1.1.0: no same-frame exception (1.0.0: mov [rh_same],rax = 0.5 ms)
 rh_init_done:
   lea rcx,[rsp+0x60]
   call kernel32.QueryPerformanceCounter

@@ -51,9 +51,9 @@ The fix is a single `dinput8.dll` that the game loads from its own folder. It pa
 3. **Restores the 60 FPS rule** there: each hitbox can hit each monster once. A repeat hit from a hitbox
    that has already hit is reported to the game as a miss.
 
-Exceptions, both matching 60 FPS behaviour:
-- Hits landing in the **same frame** are still allowed, e.g. the body and a part of a large enemy.
-- A **new** hitbox is never held back, even if the game reuses an old hitbox's memory address.
+Above 60 FPS a stuck hitbox can also hit several parts of a large monster in the same frame; at 60 FPS
+that practically never happens, so those extra hits are held back too. The one exception: a **new**
+hitbox is never held back, even if the game reuses an old hitbox's memory address.
 
 At 60 FPS the fix leaves combat unchanged. Above 60 FPS it removes the bursts, and per-hit damage and
 hit timing match 60 FPS.
@@ -93,7 +93,9 @@ That's all; nothing else is touched.
 | `LogToFile` | `1` | write `ys8_hitfix.log` (startup checks, stopped bursts, totals at exit) |
 | `CheckExeHash` | `1` | refuse to patch anything but the supported `ys8.exe`. Keep this at `1` |
 | `IdleMs` | `60` | a hitbox that hasn't tried to hit a monster for this long counts as a new hitbox |
-| `SameFrameUs` | `500` | hits closer together than this (microseconds) count as the same frame |
+| `SameFrameUs` | `0` | `0` = strictly one hit per hitbox per monster. A value above 0 also allows extra hits on other parts within that many microseconds of the first (1.0.0 used `500`, which let small bursts through) |
+| `Diagnostics` | `0` | `1` = record every hit decision to `ys8_hitfix_diag.csv`, useful for bug reports |
+| `MarkerKey` | `119` (F8) | with `Diagnostics=1`, pressing this key writes a marker line, e.g. right after something odd happens |
 
 You shouldn't need to change `IdleMs` or `SameFrameUs`; see [docs/TECHNICAL.md](docs/TECHNICAL.md)
 for what they do.
@@ -132,6 +134,11 @@ The fix doesn't read or write save data. As with any mod, backing up your saves 
 
 **Do I still need to cap the frame rate?**
 Not for this bug. Cap or V-Sync as you like for smoothness.
+
+**Something still looks wrong.**
+Set `Diagnostics=1`, play until it happens, press F8 right after, close the game, and attach
+`ys8_hitfix_diag.csv` and `ys8_hitfix.log` to an issue. Note that a few damage numbers close together
+are normal: overlapping skills (e.g. two Tornado Swords) can tick at the same moment at 60 FPS too.
 
 **It says "unknown build" in the log.**
 Your `ys8.exe` differs from the supported one. The fix deliberately does nothing in that case.

@@ -48,6 +48,17 @@ What to look for:
 The fix's own log (`ys8_hitfix.log`) lists every stuck hitbox it stopped and prints totals when the game
 exits. At 60 FPS the "held back" total should stay at or near zero.
 
+## Diagnostic mode (no Cheat Engine needed)
+
+Set `Diagnostics=1` in `ys8_hitfix.ini`. The fix then writes `ys8_hitfix_diag.csv` next to the DLL with
+one row per hit attempt that reached the damage call: time (µs since start), thread, decision
+(`N` new hitbox, `R` reused address, `S` same frame (only with `SameFrameUs` > 0), `H` held back),
+hitbox, monster (root), hurtbox, attack data pointer, and the damage routine's result (non-zero = it
+landed; `-1` = not called). Pressing F8 (`MarkerKey`) adds an `M` row. Pointers change between sessions.
+
+Useful comparisons, uncapped vs 60 FPS: landed hits per hitbox, hits per tick of the most common attack
+(Tornado Sword's ticks are about a third of a second apart), and the most landed hits in any 50 ms.
+
 ## Notes
 
 - Timestamps come from the system tick count (~16 ms resolution). The Cheat Engine breakpoint itself

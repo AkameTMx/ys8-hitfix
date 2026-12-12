@@ -25,6 +25,9 @@ are offsets from the base of `ys8.exe` (default image base `0x140000000`) for th
    (`research/rehit_throttle.cea`). The script also recorded every decision in a ring buffer, so the
    game's hit attempts could be compared hitbox by hitbox at 60 FPS and uncapped.
 4. **Implement.** The rule that matched 60 FPS behaviour was turned into the proxy DLL.
+5. **Refine.** The DLL's diagnostic mode (`Diagnostics=1`) logs every decision with hitbox, target,
+   attack and the damage handler's result. Comparing uncapped and 60 FPS with it led to the stricter
+   1.1.0 rule (§5).
 
 ## 3. Where hits are applied
 
@@ -63,6 +66,8 @@ Comparing hit attempts by hitbox object:
   For roughly 0.1–0.3 s they pass the collision test and reach the hook site **on every frame**, often
   on several parts of the monster at once. That's the burst, and the number of extra hits grows with
   frame rate.
+- Stuck hitboxes often appear in pairs a few milliseconds apart, and in its first frame a stuck
+  hitbox frequently connects with several parts of a multi-part monster at once.
 - The same thing can occasionally happen at 60 FPS, on a much smaller scale.
 
 Why the hitbox isn't retired has not been pinned down in the game code. A plausible explanation,
@@ -85,7 +90,6 @@ the target:
 |---|---|
 | first attempt by this hitbox on this monster | allow |
 | this hitbox hasn't attempted this monster for more than `IdleMs` (default 60 ms) | allow: the address was reused by a new hitbox |
-| within `SameFrameUs` (default 0.5 ms) of the last allowed hit | allow: same frame, e.g. body + part |
 | anything else | **hold back** |
 
 Every attempt refreshes the idle timer, so a stuck hitbox that keeps trying stays held back until it
@@ -95,7 +99,10 @@ attack doesn't land.
 Why these values:
 - The game was observed reusing a hitbox address only after a noticeably longer pause than 60 ms.
 - A stuck hitbox retries every frame, which is under 34 ms even at 30 FPS.
-- Same-frame multi-target hits are within microseconds of each other.
+- A first-frame exception for hits on several parts at once (`SameFrameUs`, 0.5 ms in 1.0.0) turned out
+  to be wrong: above 60 FPS a stuck hitbox's first frame often hit the body and up to three parts
+  (sometimes one part twice), which still showed as small bursts. At 60 FPS that happened about once a
+  minute. Since 1.1.0 the default is `SameFrameUs=0`: strictly one hit per hitbox per monster.
 
 The state lives in a 4096-entry, 4-way set-associative table with least-recently-used replacement. If
 an entry is evicted, the next attempt is treated as new, so the table fails *open*: at worst one extra
@@ -118,9 +125,13 @@ hit, never a lost legitimate hit.
 
 ### Verification summary
 
-- At 60 FPS the fix held back no hits.
-- Uncapped, bursts disappeared. The share of hits per attack type, per-hit damage, and the rhythm of
-  Tornado Sword ticks and normal hits matched 60 FPS.
+- Verified with the DLL's diagnostic mode (`Diagnostics=1`, every decision and the damage handler's
+  result logged), playing uncapped and at 60 FPS in one session:
+  - Landed hits per hitbox, the number of hits per Tornado Sword tick (including the occasional
+    double tick when two Tornado Swords overlap), tick spacing and the densest 50 ms of hits matched
+    between uncapped and 60 FPS.
+  - At 60 FPS the fix held back only the rare stuck hitbox that also occurs there.
+- Per-hit damage was the same at every frame rate (HP logger).
 - The DLL's decision logic was replayed against attempts recorded from the live game and made the
   same decisions as the Cheat Engine prototype that was tested in-game.
 

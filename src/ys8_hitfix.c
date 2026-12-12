@@ -8,9 +8,10 @@
  *
  * Fix: at the point where a confirmed hit is handed to the damage handler (ys8.exe+2E0EAC on the
  * supported build), allow one hit per (hitbox object, monster). The monster is the body of a multi-part
- * enemy. Also allowed: a new hitbox reusing an old address (no attempt for IdleMs) and extra hits in
- * the same frame (< SameFrameUs). A held-back hit is reported to the game as "didn't hit".
- * Measured at 60 FPS this holds back nothing.
+ * enemy. Also allowed: a new hitbox reusing an old address (no attempt for IdleMs). A held-back hit is
+ * reported to the game as "didn't hit". At 60 FPS a hitbox practically never hits a monster twice, so
+ * this holds back (almost) nothing there. Above 60 FPS a hitbox's first frame can also hit several
+ * parts of a monster at once; those extra hits are held back too (SameFrameUs=0, the default).
  *
  * Install: put dinput8.dll + ys8_hitfix.ini next to ys8.exe. Uninstall: delete both (and the .log).
  */
@@ -22,7 +23,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define FIX_VERSION "1.0.0"
+#define FIX_VERSION "1.1.0"
 
 /* Supported build: Steam ys8.exe 1.0.0.1 (January 2020 PH3 update, 64-bit) */
 static const uint8_t KNOWN_SHA256[32] = {
@@ -76,10 +77,90 @@ typedef struct {
 static Entry g_table[TABLE_SIZE];
 static volatile LONG64 g_n_new, g_n_reuse, g_n_same, g_n_held, g_n_stuck;
 
+/* ---------- diagnostics (Diagnostics=1): every decision to ys8_hitfix_diag.csv ---------- */
+typedef struct {
+    volatile LONG64 seq;  /* index + 1 once the record is complete */
+    int64_t t;            /* QPC ticks */
+    void *hitbox, *root, *target, *attack;
+    uint32_t tid;
+    char kind;            /* N new, R reused address, S same frame, H held, M marker */
+    volatile int result;  /* damage handler return value, -1 = not called */
+} DiagRec;
+#define DIAG_SIZE (1 << 16)
+static int g_diag, g_marker_key;
+static DiagRec *g_ring;
+static volatile LONG64 g_widx, g_ridx, g_last_idx = -1;
+static HANDLE g_diagf = INVALID_HANDLE_VALUE;
+static int64_t g_qpf, g_t0;
+
+static LONG64 diag_push(char kind, int64_t t, void *hitbox, void *root, void *target, void *attack) {
+    LONG64 i = InterlockedIncrement64(&g_widx) - 1;
+    DiagRec *r = &g_ring[i & (DIAG_SIZE - 1)];
+    r->t = t; r->hitbox = hitbox; r->root = root; r->target = target; r->attack = attack;
+    r->tid = GetCurrentThreadId(); r->kind = kind; r->result = -1;
+    InterlockedExchange64(&r->seq, i + 1);
+    return i;
+}
+
+/* Writes completed records; a record whose damage result isn't known yet waits up to ~100 ms. */
+static void diag_drain(int final) {
+    static char buf[1 << 16];
+    int n = 0;
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    while (g_ridx < g_widx) {
+        DiagRec *r = &g_ring[g_ridx & (DIAG_SIZE - 1)];
+        if (r->seq != g_ridx + 1) break;
+        if (!final && r->kind != 'H' && r->kind != 'M' && r->result < 0 && q.QuadPart - r->t < g_qpf / 10) break;
+        n += snprintf(buf + n, sizeof buf - n, "%.1f,%u,%c,%p,%p,%p,%p,%d\r\n",
+                      (double)(r->t - g_t0) * 1e6 / (double)g_qpf, r->tid, r->kind,
+                      r->hitbox, r->root, r->target, r->attack, r->result);
+        g_ridx++;
+        if (n > (int)sizeof buf - 200) {
+            DWORD w; WriteFile(g_diagf, buf, n, &w, NULL); n = 0;
+        }
+    }
+    if (n) { DWORD w; WriteFile(g_diagf, buf, n, &w, NULL); }
+}
+
+static DWORD WINAPI diag_thread(LPVOID unused) {
+    int was_down = 0;
+    for (;;) {
+        Sleep(15);
+        int down = g_marker_key && (GetAsyncKeyState(g_marker_key) & 0x8000);
+        if (down && !was_down) {
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            diag_push('M', q.QuadPart, 0, 0, 0, 0);
+        }
+        was_down = down;
+        diag_drain(0);
+    }
+    return 0;
+}
+
+/* Called by the stub after the damage handler returns (diagnostics only). */
+__attribute__((used, noinline)) void rh_after(int result) {
+    LONG64 i = g_last_idx;
+    if (i >= 0) g_ring[i & (DIAG_SIZE - 1)].result = result;
+}
+
+static int decide_core(uint8_t *rec, uint8_t *target, int64_t now, char *kind);
+
 __attribute__((used, noinline)) int rh_decide(uint8_t *rec, uint8_t *target) {
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
-    int64_t now = q.QuadPart;
+    char kind;
+    int allow = decide_core(rec, target, q.QuadPart, &kind);
+    if (g_diag) {
+        void *root = *(void **)(target + TARGET_PARENT);
+        LONG64 i = diag_push(kind, q.QuadPart, *(void **)(rec + REC_HITBOX), root ? root : target, target, *(void **)rec);
+        g_last_idx = allow ? i : -1;
+    }
+    return allow;
+}
+
+static int decide_core(uint8_t *rec, uint8_t *target, int64_t now, char *kind) {
     void *hitbox = *(void **)(rec + REC_HITBOX);
     void *root = *(void **)(target + TARGET_PARENT);
     if (!root) root = target;
@@ -99,6 +180,7 @@ __attribute__((used, noinline)) int rh_decide(uint8_t *rec, uint8_t *target) {
         e->t_last = e->t_allow = now;
         e->held_logged = 0;
         g_n_new++;
+        *kind = 'N';
         return 1;
     }
     int64_t idle = now - e->t_last;
@@ -107,13 +189,16 @@ __attribute__((used, noinline)) int rh_decide(uint8_t *rec, uint8_t *target) {
         e->t_allow = now;
         e->held_logged = 0;
         g_n_reuse++;
+        *kind = 'R';
         return 1;
     }
     if (now - e->t_allow < g_same_ticks) {  /* same frame (e.g. body + part) */
         g_n_same++;
+        *kind = 'S';
         return 1;
     }
     g_n_held++;
+    *kind = 'H';
     if (!e->held_logged) {
         e->held_logged = 1;
         g_n_stuck++;
@@ -147,6 +232,15 @@ __asm__(
     "  add rsp, 0x68\n"
     "  pop r11\n  pop r10\n  pop r9\n  pop r8\n  pop rdx\n  pop rcx\n  pop rax\n"
     "  call qword ptr [rip+g_orig_fn]\n"
+    "  cmp dword ptr [rip+g_diag], 0\n"
+    "  je 2f\n"
+    "  push rax\n"
+    "  sub rsp, 0x28\n" /* rsp was 16-aligned after the call; push + 0x28 keeps it aligned */
+    "  mov ecx, eax\n"
+    "  call rh_after\n"
+    "  add rsp, 0x28\n"
+    "  pop rax\n"
+    "2:\n"
     "  jmp qword ptr [rip+g_ret_addr]\n"
     "1:\n"
     "  add rsp, 0x68\n"
@@ -314,20 +408,41 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_log = GetPrivateProfileIntW(L"Fix", L"LogToFile", 1, ini);
         g_check_hash = GetPrivateProfileIntW(L"Fix", L"CheckExeHash", 1, ini);
         int idle_ms = GetPrivateProfileIntW(L"Fix", L"IdleMs", 60, ini);
-        int same_us = GetPrivateProfileIntW(L"Fix", L"SameFrameUs", 500, ini);
+        int same_us = GetPrivateProfileIntW(L"Fix", L"SameFrameUs", 0, ini);
+        g_diag = GetPrivateProfileIntW(L"Fix", L"Diagnostics", 0, ini);
+        g_marker_key = GetPrivateProfileIntW(L"Fix", L"MarkerKey", VK_F8, ini);
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
+        g_qpf = f.QuadPart;
+        { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_t0 = q.QuadPart; }
         g_idle_ticks = f.QuadPart * idle_ms / 1000;
         g_same_ticks = f.QuadPart * same_us / 1000000;
         if (g_log)
             g_logf = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         logf_("ys8_hitfix %s loaded (Enabled=%d IdleMs=%d SameFrameUs=%d)", FIX_VERSION, g_enabled, idle_ms, same_us);
+        if (g_enabled && g_diag) {
+            wchar_t dp[MAX_PATH];
+            swprintf(dp, MAX_PATH, L"%lsys8_hitfix_diag.csv", g_dir);
+            g_ring = (DiagRec *)VirtualAlloc(NULL, sizeof(DiagRec) * DIAG_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            g_diagf = CreateFileW(dp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (!g_ring || g_diagf == INVALID_HANDLE_VALUE) {
+                g_diag = 0;
+                logf_("WARNING: could not set up diagnostics");
+            } else {
+                static const char hdr[] = "t_us,thread,kind,hitbox,root,target,attack,result\r\n";
+                DWORD w; WriteFile(g_diagf, hdr, sizeof hdr - 1, &w, NULL);
+                HANDLE th = CreateThread(NULL, 0, diag_thread, NULL, 0, NULL);
+                if (th) CloseHandle(th);
+                logf_("diagnostics on: ys8_hitfix_diag.csv, marker key 0x%X", g_marker_key);
+            }
+        }
         if (g_enabled) install();
         else logf_("disabled in ini; game runs unmodified");
     } else if (reason == DLL_PROCESS_DETACH) {
         logf_("exit: hits allowed new=%lld reused-address=%lld same-frame=%lld; held back %lld from %lld stuck hitboxes",
               (long long)g_n_new, (long long)g_n_reuse, (long long)g_n_same, (long long)g_n_held, (long long)g_n_stuck);
         if (g_logf != INVALID_HANDLE_VALUE) CloseHandle(g_logf);
+        if (g_diag) { diag_drain(1); CloseHandle(g_diagf); }
     }
     return TRUE;
 }
