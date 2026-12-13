@@ -13,6 +13,13 @@
  * this holds back (almost) nothing there. Above 60 FPS a hitbox's first frame can also hit several
  * parts of a monster at once; those extra hits are held back too (SameFrameUs=0, the default).
  *
+ * Second fix (TurnLeanFix): when running, the character leans into turns. The game moves the lean
+ * toward its target with lerp(lean, target, t) once per frame (call at ys8.exe+223FFE), with t tuned
+ * for 60 FPS. Above 60 FPS the lean follows the frame-to-frame pulses of the turn input much faster,
+ * which looks like the character twitching on small stick corrections. The fix replaces t with
+ * 1 - (1 - t)^f, f = frame time in 1/60 s units, so the lean is smoothed the same per second as at
+ * 60 FPS. At 60 FPS f = 1 and nothing changes.
+ *
  * Install: put dinput8.dll + ys8_hitfix.ini next to ys8.exe. Uninstall: delete both (and the .log).
  */
 #define WIN32_LEAN_AND_MEAN
@@ -22,8 +29,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <math.h>
 
-#define FIX_VERSION "1.1.0"
+#define FIX_VERSION "1.2.0"
 
 /* Supported build: Steam ys8.exe 1.0.0.1 (January 2020 PH3 update, 64-bit) */
 static const uint8_t KNOWN_SHA256[32] = {
@@ -42,8 +50,18 @@ static const uint8_t PAT_TARGET[] = {0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0
 #define REC_HITBOX 0x18
 #define TARGET_PARENT 0x8B0
 
+/* Turn-lean smoothing: movss xmm0,[rbx+3760] / movaps xmm2,xmm11 / movaps xmm1,xmm6 / call <lerp> / movaps xmm6,[rsp+60] */
+static const uint8_t PAT_LEAN[] = {0xF3, 0x0F, 0x10, 0x83, 0x60, 0x37, 0x00, 0x00, 0x41, 0x0F, 0x28, 0xD3, 0x0F, 0x28, 0xCE,
+                                   0xE8, 0, 0, 0, 0, 0x0F, 0x28, 0x74, 0x24, 0x60};
+static const uint8_t MASK_LEAN[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1};
+#define LEAN_CALL_OFFSET 15
+/* lerp(a, b, t) = a + (b - a) * t: subss xmm1,xmm0 / mulss xmm1,xmm2 / addss xmm1,xmm0 / movaps xmm0,xmm1 / ret */
+static const uint8_t PAT_LERP[] = {0xF3, 0x0F, 0x5C, 0xC8, 0xF3, 0x0F, 0x59, 0xCA, 0xF3, 0x0F, 0x58, 0xC8, 0x0F, 0x28, 0xC1, 0xC3};
+/* Character +0xE0 = frame time in 1/30 s units (0.5 at 60 FPS); read by tl_stub */
+#define CHAR_FRAMETIME 0xE0
+
 /* ---------- config / log ---------- */
-static int g_enabled = 1, g_log = 1, g_check_hash = 1;
+static int g_enabled = 1, g_log = 1, g_check_hash = 1, g_hitfix = 1, g_leanfix = 1;
 static int64_t g_idle_ticks, g_same_ticks;
 static HANDLE g_logf = INVALID_HANDLE_VALUE;
 static wchar_t g_dir[MAX_PATH];
@@ -249,6 +267,37 @@ __asm__(
     "  jmp qword ptr [rip+g_ret_addr]\n"
     ".att_syntax prefix\n");
 
+/* ---------- turn-lean smoothing (TurnLeanFix) ---------- */
+/* Rate t per frame at 60 FPS -> the rate that gives the same smoothing per second at this frame time. */
+__attribute__((used, noinline)) float tl_rate(float t, float frametime30) {
+    float f = 2.0f * frametime30; /* frame time in 1/60 s units */
+    if (!(f > 0.001f) || !(t > 0.0f) || !(t < 1.0f)) return t;
+    if (f > 4.0f) f = 4.0f;
+    return 1.0f - powf(1.0f - t, f);
+}
+
+/* Reached by call (via trampoline) instead of the game's lerp; rbx = character (non-volatile).
+ * xmm0 = current lean, xmm1 = target, xmm2 = rate t. Only xmm0 is used after the call. */
+void *g_lerp_fn;
+extern void tl_stub(void);
+__asm__(
+    ".text\n"
+    ".globl tl_stub\n"
+    ".intel_syntax noprefix\n"
+    "tl_stub:\n"
+    "  sub rsp, 0x48\n" /* entry rsp = 8 mod 16; 0x48 makes it 16-aligned */
+    "  movdqu [rsp+0x20], xmm0\n"
+    "  movdqu [rsp+0x30], xmm1\n"
+    "  movaps xmm0, xmm2\n"
+    "  movss xmm1, dword ptr [rbx+0xE0]\n"
+    "  call tl_rate\n"
+    "  movaps xmm2, xmm0\n"
+    "  movdqu xmm0, [rsp+0x20]\n"
+    "  movdqu xmm1, [rsp+0x30]\n"
+    "  add rsp, 0x48\n"
+    "  jmp qword ptr [rip+g_lerp_fn]\n"
+    ".att_syntax prefix\n");
+
 /* ---------- install ---------- */
 static int sha256_file(const wchar_t *path, uint8_t out[32]) {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -301,6 +350,40 @@ static void *alloc_near(uint8_t *addr, size_t size) {
     return NULL;
 }
 
+static uint8_t *make_trampoline(uint8_t *site_addr, void *dest) {
+    uint8_t *tramp = alloc_near(site_addr, 64);
+    if (!tramp) return NULL;
+    tramp[0] = 0xFF; tramp[1] = 0x25; *(int32_t *)(tramp + 2) = 0;  /* jmp [rip+0] */
+    *(void **)(tramp + 6) = dest;
+    DWORD oldp;
+    VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &oldp);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+    return tramp;
+}
+
+static void install_leanfix(uint8_t *mod, uint8_t *text, size_t text_len) {
+    int count;
+    uint8_t *m = find_pattern(text, text_len, PAT_LEAN, MASK_LEAN, sizeof PAT_LEAN, &count);
+    if (count != 1) { logf_("ERROR: turn-lean pattern found %d times (expected 1); turn-lean fix NOT applied", count); return; }
+    uint8_t *site = m + LEAN_CALL_OFFSET;
+    uint8_t *target = site + 5 + *(int32_t *)(site + 1);
+    if (memcmp(target, PAT_LERP, sizeof PAT_LERP) != 0) { logf_("ERROR: turn-lean call target is not the expected lerp; turn-lean fix NOT applied"); return; }
+    uint8_t *tramp = make_trampoline(site, (void *)tl_stub);
+    if (!tramp) { logf_("ERROR: could not allocate trampoline; turn-lean fix NOT applied"); return; }
+    int64_t rel = tramp - (site + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) { logf_("ERROR: trampoline out of range; turn-lean fix NOT applied"); return; }
+    g_lerp_fn = target;
+    DWORD oldp;
+    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldp)) { logf_("ERROR: VirtualProtect failed; turn-lean fix NOT applied"); return; }
+    *(int32_t *)(site + 1) = (int32_t)rel; /* keep the call (E8), point it at the trampoline */
+    VirtualProtect(site, 5, oldp, &oldp);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    logf_("turn-lean fix applied: hook at ys8.exe+%llX, lerp ys8.exe+%llX",
+          (unsigned long long)(site - mod), (unsigned long long)(target - mod));
+}
+
+static void install_hitfix(uint8_t *mod, uint8_t *text, size_t text_len);
+
 static void install(void) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -327,6 +410,13 @@ static void install(void) {
         if (memcmp(sec[i].Name, ".text", 6) == 0) { text = mod + sec[i].VirtualAddress; text_len = sec[i].Misc.VirtualSize; }
     if (!text) { logf_("ERROR: no .text section; fix NOT applied"); return; }
 
+    if (g_hitfix) install_hitfix(mod, text, text_len);
+    else logf_("damage fix disabled in ini (HitFix=0)");
+    if (g_leanfix) install_leanfix(mod, text, text_len);
+    else logf_("turn-lean fix disabled in ini (TurnLeanFix=0)");
+}
+
+static void install_hitfix(uint8_t *mod, uint8_t *text, size_t text_len) {
     int count;
     uint8_t *m = find_pattern(text, text_len, PAT_SITE, MASK_SITE, sizeof PAT_SITE, &count);
     if (count != 1) { logf_("ERROR: hook pattern found %d times (expected 1); fix NOT applied", count); return; }
@@ -407,6 +497,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_enabled = GetPrivateProfileIntW(L"Fix", L"Enabled", 1, ini);
         g_log = GetPrivateProfileIntW(L"Fix", L"LogToFile", 1, ini);
         g_check_hash = GetPrivateProfileIntW(L"Fix", L"CheckExeHash", 1, ini);
+        g_hitfix = GetPrivateProfileIntW(L"Fix", L"HitFix", 1, ini);
+        g_leanfix = GetPrivateProfileIntW(L"Fix", L"TurnLeanFix", 1, ini);
         int idle_ms = GetPrivateProfileIntW(L"Fix", L"IdleMs", 60, ini);
         int same_us = GetPrivateProfileIntW(L"Fix", L"SameFrameUs", 0, ini);
         g_diag = GetPrivateProfileIntW(L"Fix", L"Diagnostics", 0, ini);
@@ -419,7 +511,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_same_ticks = f.QuadPart * same_us / 1000000;
         if (g_log)
             g_logf = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        logf_("ys8_hitfix %s loaded (Enabled=%d IdleMs=%d SameFrameUs=%d)", FIX_VERSION, g_enabled, idle_ms, same_us);
+        logf_("ys8_hitfix %s loaded (Enabled=%d HitFix=%d TurnLeanFix=%d IdleMs=%d SameFrameUs=%d)", FIX_VERSION,
+              g_enabled, g_hitfix, g_leanfix, idle_ms, same_us);
         if (g_enabled && g_diag) {
             wchar_t dp[MAX_PATH];
             swprintf(dp, MAX_PATH, L"%lsys8_hitfix_diag.csv", g_dir);

@@ -1,6 +1,7 @@
 # Technical notes
 
-This document explains how the bug was investigated, what causes it, and how the fix works. Addresses
+This document explains how the damage bug was investigated, what causes it, and how the fix works. The
+movement (turn lean) fix is described in [TURN_LEAN.md](TURN_LEAN.md). Addresses
 are offsets from the base of `ys8.exe` (default image base `0x140000000`) for the supported Steam build
 1.0.0.1. Function names are descriptive labels, not the game's own.
 

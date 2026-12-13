@@ -51,8 +51,8 @@ you want to debug.
 ## Checking a build
 
 The DLL should export `DirectInput8Create`, `DllCanUnloadNow`, `DllGetClassObject`,
-`DllRegisterServer` and `DllUnregisterServer`, and import only `KERNEL32.dll`, `bcrypt.dll` and
-`api-ms-win-crt-*` DLLs. For example, with llvm-mingw:
+`DllRegisterServer` and `DllUnregisterServer`, and import only `KERNEL32.dll`, `USER32.dll` (marker
+key), `bcrypt.dll` and `api-ms-win-crt-*` DLLs. For example, with llvm-mingw:
 
 ```sh
 llvm-objdump -p build/dinput8.dll | grep -E "DLL Name|^\s+[0-9]+\s+\S+$"

@@ -1,20 +1,25 @@
 # ys8-hitfix
 
-A small, removable fix for the **high-frame-rate damage bug** in the PC version of
-*Ys VIII: Lacrimosa of DANA*.
+A small, removable fix for **high-frame-rate bugs** in the PC version of *Ys VIII: Lacrimosa of DANA*:
+the **damage bug** and **twitchy movement** when running.
 
 Above 60 FPS, attacks (Adol's **Tornado Sword** is the best-known case) sometimes produce a sudden **burst
 of damage numbers** that can wipe out a boss in a moment. The bug has been around since the January 2020
 update that made high frame rates practical, and it was never patched. The usual workaround is capping
 the game at 60 FPS.
 
-With this fix you can play at any frame rate and get the same combat results as at 60 FPS.
+Running is also affected: above 60 FPS the character visibly **twitches** on small stick corrections
+while running, which doesn't happen at 60 FPS.
+
+With this fix you can play at any frame rate and get the same combat results and the same movement
+feel as at 60 FPS.
 
 ---
 
 ## Contents
 - [What the bug is](#what-the-bug-is)
 - [What the fix does](#what-the-fix-does)
+- [Twitchy movement when running](#twitchy-movement-when-running)
 - [Download and install](#download-and-install)
 - [Uninstall](#uninstall)
 - [Settings](#settings)
@@ -60,6 +65,18 @@ hit timing match 60 FPS.
 
 No game files are changed on disk. Everything happens in memory while the game runs.
 
+## Twitchy movement when running
+
+When running, the character **leans into turns**. Each frame the game moves the lean a fixed fraction
+of the way toward its target, a fraction chosen for 60 FPS. A controller's stick input reaches the game
+in small steps, so the lean target pulses slightly on small corrections. At 60 FPS the smoothing hides
+those pulses. At higher frame rates the same per-frame fraction is applied many more times per second,
+so the lean follows every pulse and the character twitches. Keyboard input doesn't show it, because
+its direction doesn't change in small steps.
+
+The fix adjusts that fraction to the actual frame time, so the lean is smoothed **the same per second
+as at 60 FPS**. At 60 FPS nothing changes. Details in [docs/TURN_LEAN.md](docs/TURN_LEAN.md).
+
 ## Download and install
 
 1. Download `ys8-hitfix-<version>.zip` from the **Releases** page.
@@ -73,6 +90,7 @@ To check that it's working, open `ys8_hitfix.log`, which is created next to the 
 ```
 ... ys8.exe build recognised (Steam 1.0.0.1)
 ... fix applied: hook at ys8.exe+..., damage handler ys8.exe+...
+... turn-lean fix applied: hook at ys8.exe+..., lerp ys8.exe+...
 ```
 
 During play, a line `held repeat hits from stuck hitbox ...` appears each time the fix stops a burst.
@@ -90,6 +108,8 @@ That's all; nothing else is touched.
 | Key | Default | Meaning |
 |---|---|---|
 | `Enabled` | `1` | `0` = the DLL only passes DirectInput through and the game runs unmodified |
+| `HitFix` | `1` | the damage fix (`0` = off) |
+| `TurnLeanFix` | `1` | the running/turning smoothness fix (`0` = off) |
 | `LogToFile` | `1` | write `ys8_hitfix.log` (startup checks, stopped bursts, totals at exit) |
 | `CheckExeHash` | `1` | refuse to patch anything but the supported `ys8.exe`. Keep this at `1` |
 | `IdleMs` | `60` | a hitbox that hasn't tried to hit a monster for this long counts as a new hitbox |
@@ -116,8 +136,8 @@ If you have another build and want it supported, open an issue with its hash.
   game's combat code, so they shouldn't conflict. The only catch is the **file name**: only one file in
   the game folder can be called `dinput8.dll`. If another mod wants that name, install it under a
   different name (for Special K use global injection, or a local `dxgi.dll` / `d3d11.dll`).
-- **Cheat Engine tables** that patch the same spot (ys8.exe+2E0EAC) will conflict. Tables that only read
-  memory, or patch other code, are fine.
+- **Cheat Engine tables** that patch the same spots (ys8.exe+2E0EAC, ys8.exe+223FFE) will conflict.
+  Tables that only read memory, or patch other code, are fine.
 - **Co-op mode** (`--coop`): not specifically tested.
 
 ## FAQ
@@ -133,7 +153,10 @@ multi-hit skills still land all of their hits, because each of those hits is its
 The fix doesn't read or write save data. As with any mod, backing up your saves first is a good idea.
 
 **Do I still need to cap the frame rate?**
-Not for this bug. Cap or V-Sync as you like for smoothness.
+Not for these bugs. Cap or V-Sync as you like for smoothness.
+
+**Can I use only one of the fixes?**
+Yes. Set `HitFix=0` or `TurnLeanFix=0` in `ys8_hitfix.ini`.
 
 **Something still looks wrong.**
 Set `Diagnostics=1`, play until it happens, press F8 right after, close the game, and attach
@@ -157,6 +180,7 @@ Output: `build/dinput8.dll` and `build/ys8_hitfix.ini`. Details in [docs/BUILDIN
 
 - [docs/TECHNICAL.md](docs/TECHNICAL.md): how the bug was found, the root cause, and exactly how the
   fix works (hook site, byte patterns, decision rule).
+- [docs/TURN_LEAN.md](docs/TURN_LEAN.md): the movement fix: cause, hook and how it was found.
 - [docs/BUILDING.md](docs/BUILDING.md): toolchains, build options, making a release.
 - [docs/TESTING.md](docs/TESTING.md): how to measure the bug and verify the fix yourself.
 - [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md): detailed findings, offsets, call chain and pitfalls, for

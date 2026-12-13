@@ -1,0 +1,132 @@
+{ Ys VIII high-FPS movement twitch, EXPERIMENT: frame-rate independent turn lean.
+  Build: Steam ys8.exe 1.0.0.1 (asserts below check the bytes).
+
+  Findings:
+  - ys8.exe+228C40 (character movement update) turns the character: facing [+0x900] moves toward the
+    target [+0x90C] by at most turn speed x [+0xE0]. [+0xE0] = per-character frame time in 1/30 s
+    units (measured: 0.5 at 60 FPS, ~0.15 at 200 FPS). That part is frame-rate independent.
+  - It then calls ys8.exe+223E40 (calls at +22A555 / +22A5F9) with the turn of THIS FRAME (xmm1).
+    223E40 sets a body-lean target = +-20deg * (turn / 15deg)^2, or 0 if the turn this frame is under
+    0.01 rad, and moves the lean [+0x3760] toward it with lerp(lean, target, 0.15 or 0.75)
+    (call ys8.exe+1CE160 at +223FFE), once per frame.
+  - Both use "per frame" values tuned for 60 FPS. Above 60 the per-frame turn is smaller (the lean
+    target flickers around the threshold) and the smoothing runs more often (follows the flicker).
+
+  Result: half 1 (tf_flags+0) is REJECTED: stick input reaches the game in steps, so dividing the
+  turn of a "jump" frame by f made the lean far too large. Half 2 (tf_flags+1) is the fix the DLL
+  uses (TurnLeanFix). Half 1 is off by default here.
+
+  Fix (each half can be switched separately while running):
+    f = 2 x [+0xE0] = frame time in 1/60 s units (1.0 at 60 FPS)
+    tf_flags+0 = 1: turn passed to 223E40 is divided by f   (turn per 1/60 s)
+    tf_flags+1 = 1: lerp rate t becomes 1 - (1 - t)^f       (same smoothing per second as at 60 FPS)
+  At 60 FPS f = 1, so both are no-ops there.
+  Pause the game (open the menu) before enabling or disabling the whole script. }
+
+[ENABLE]
+assert(ys8.exe+22A555, E8 E6 98 FF FF)
+assert(ys8.exe+22A5F9, E8 42 98 FF FF)
+assert(ys8.exe+223FFE, E8 5D A1 FA FF)
+alloc(tf_mem,$400,ys8.exe)
+label(lean_in)
+label(lean_skip)
+label(lean_lerp)
+label(lerp_skip)
+label(tf_flags)
+label(tf_minE)
+label(tf_maxE)
+label(tf_one)
+label(tf_scale)
+label(tf_t)
+label(tf_e)
+label(tf_x)
+label(tf_n)
+label(tf_p)
+registersymbol(tf_flags)
+
+tf_mem:
+lean_in:                            // rcx = character, xmm1 = turn this frame, xmm2 = 15 deg
+  cmp byte ptr [tf_flags],0
+  je lean_skip
+  movss xmm4,[rcx+E0]
+  mulss xmm4,[tf_scale]             // f = 2 x frame time in 1/30 s
+  comiss xmm4,[tf_minE]
+  jbe lean_skip
+  minss xmm4,[tf_maxE]
+  divss xmm1,xmm4                   // turn per 1/60 s
+lean_skip:
+  jmp ys8.exe+223E40
+
+lean_lerp:                          // rbx = character, xmm0 = lean, xmm1 = target, xmm2 = rate t
+  cmp byte ptr [tf_flags+1],0
+  je lerp_skip
+  movss xmm4,[rbx+E0]
+  mulss xmm4,[tf_scale]
+  comiss xmm4,[tf_minE]
+  jbe lerp_skip
+  minss xmm4,[tf_maxE]
+  xorps xmm5,xmm5
+  comiss xmm2,xmm5
+  jbe lerp_skip                     // t <= 0
+  comiss xmm2,[tf_one]
+  jae lerp_skip                     // t >= 1
+  movss [tf_t],xmm2
+  movss [tf_e],xmm4
+  fld1
+  fsub dword ptr [tf_t]             // st0 = 1 - t
+  fld dword ptr [tf_e]              // st0 = e, st1 = 1 - t
+  fxch                              // st0 = 1 - t, st1 = e
+  fyl2x                             // st0 = x = e * log2(1 - t)
+  fst dword ptr [tf_x]
+  frndint                           // st0 = n
+  fst dword ptr [tf_n]
+  fld dword ptr [tf_x]              // st0 = x, st1 = n
+  fsub dword ptr [tf_n]             // st0 = x - n
+  f2xm1                             // st0 = 2^(x-n) - 1
+  fadd dword ptr [tf_one]           // st0 = 2^(x-n)
+  fscale                            // st0 = 2^x = (1 - t)^e, st1 = n
+  fstp dword ptr [tf_p]
+  fstp st(0)                        // FPU stack empty again
+  movss xmm2,[tf_one]
+  subss xmm2,[tf_p]                 // t' = 1 - (1 - t)^e
+lerp_skip:
+  jmp ys8.exe+1CE160
+
+tf_flags:
+  db 0 1
+align 4
+tf_minE:
+  dd (float)0.001
+tf_maxE:
+  dd (float)4
+tf_one:
+  dd (float)1
+tf_scale:
+  dd (float)2
+tf_t:
+  dd 0
+tf_e:
+  dd 0
+tf_x:
+  dd 0
+tf_n:
+  dd 0
+tf_p:
+  dd 0
+
+ys8.exe+22A555:
+  call lean_in
+ys8.exe+22A5F9:
+  call lean_in
+ys8.exe+223FFE:
+  call lean_lerp
+
+[DISABLE]
+ys8.exe+22A555:
+  db E8 E6 98 FF FF
+ys8.exe+22A5F9:
+  db E8 42 98 FF FF
+ys8.exe+223FFE:
+  db E8 5D A1 FA FF
+unregistersymbol(tf_flags)
+dealloc(tf_mem)

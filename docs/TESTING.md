@@ -59,6 +59,13 @@ landed; `-1` = not called). Pressing F8 (`MarkerKey`) adds an `M` row. Pointers 
 Useful comparisons, uncapped vs 60 FPS: landed hits per hitbox, hits per tick of the most common attack
 (Tornado Sword's ticks are about a third of a second apart), and the most landed hits in any 50 ms.
 
+## Movement (turn lean)
+
+1. Add Adol's lean to a Cheat Engine table: Float at object + `0x3760` (object = HP address − 0x1088).
+2. Run uncapped with small stick corrections, with `TurnLeanFix=0` and then `1`. Without the fix the
+   lean value jumps around and the body twitches; with it, it changes smoothly.
+3. Run in a steady circle at 60 FPS and uncapped: the lean should settle at about the same value.
+
 ## Notes
 
 - Timestamps come from the system tick count (~16 ms resolution). The Cheat Engine breakpoint itself

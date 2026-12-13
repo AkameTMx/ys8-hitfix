@@ -33,6 +33,14 @@ the DLL's C logic (compile a harness that `#include`s `ys8_hitfix.c` and overrid
 | `+0x1088` | float | current HP |
 | `+0x8B0` | ptr | parent body (non-zero only for parts of multi-part enemies) |
 | `+0x9B0`, `+0x9B8`, `+0x9BC` | flags | status bits (seen tested near the HP code) |
+| `+0xE0` | float | per-character frame time in **1/30 s** units (0.5 at 60 FPS, ~0.15 at 200 FPS) |
+| `+0x900` | float | facing angle, radians, wrapped to ±π (π = north) |
+| `+0x904` | float | another angle wrapped the same way (not investigated) |
+| `+0x908` | float | target − facing, wrapped (this frame's turn demand) |
+| `+0x90C` | float | target facing from the stick (atan2 + π), can briefly exceed ±π |
+| `+0x910`, `+0x91C` | float | turn-speed factors (max turn per frame = these × `+0xE0`) |
+| `+0x3760` | float | body lean into turns, radians, ±0.349 max (only while running) |
+| `+0x500`, `+0x504` | float | velocity (x, z); `+0x4F0` = vector damped each frame |
 | `+0x38F4`, `+0x3900` | float | timers checked in the damage handler (not investigated) |
 
 Parts of multi-part enemies have HP 999999, which the game resets to max after every hit, and pass
@@ -100,6 +108,30 @@ the same frame).
   both rates) and the densest 50 ms window matched between uncapped and 60. All threads: one (the
   collision update runs on a single thread). Address reuse (`R`) gaps were seconds long in practice.
 
+## Turn lean (movement fix, 1.2.0)
+
+How it was found:
+- Symptom: above 60 FPS, small stick corrections while **running** make the character twitch. Keyboard
+  running is fine, camera is fine, `joy.cpl` and Steam Input showed clean stick input.
+- Facing value: 694 candidates with a full-memory scan. Fix: find Adol's HP (Float exact), object =
+  HP address − 0x1088 (check `+0x78` = 1), then scan only `object … object+0x6000` (CE Memory Scan
+  Options Start/Stop) with turn → changed, stand still / run straight with keyboard → unchanged.
+  Result: `+0x900` and `+0x90C`. **Don't** create/destroy a `createFoundList(getCurrentMemscan())` in
+  CE Lua: it broke CE's own result list (access violation).
+- "Find out what writes" → movement update `228C40` (writes at `22A2D7`, `22A595`, …). Static reading:
+  max turn per frame is scaled by `+0xE0` (fine); the per-frame turn is passed to `223E40` (lean):
+  target = ±20° × (turn/15°)², 0 if turn < 0.01 rad; lean = lerp(lean, target, 0.15 running / 0.75)
+  via `1CE160` (`a + (b−a)·t`), called at `223FFE`. Run-start ramp: global `[[6CAC30]+0x181584]`
+  counts `+0xE0` per frame from 45 up to 120 (time-based), lean × min(counter/60, 1).
+- CE prototype `research/turnlean_fix.cea` with two switchable halves:
+  - **Rejected:** dividing the per-frame turn by the frame-time factor. Stick input reaches the game in
+    steps (single frames with a jump, frames with ~no change), so the jump frames were multiplied by
+    ~3.3, squared by the lean formula → lean ~11× too large ("leaning into the ground").
+  - **Adopted:** rate t → 1 − (1 − t)^f with f = 2 × `+0xE0` (1.0 at 60 FPS). Felt like 60 FPS; the lean
+    in sustained turns looked the same at 60 and uncapped.
+- Remaining per-frame thresholds (not changed, no visible effect found): `0x9AC` bit 4 "turning" flag
+  set when |turn this frame| > 0.01 (`22A575`); the 0.01 threshold for the lean target itself.
+
 ## Open questions / next steps
 
 1. Find where hitboxes are retired (start from `3CFF50` and the `+0x2EC` flag write at `2E0E79`).
@@ -107,3 +139,5 @@ the same frame).
 2. Test other characters' skills (e.g. Laxia's throwing daggers), enemy attacks on the party (turn off
    any god mode), Flash Guard / Flash Move, bosses, co-op.
 3. Support other builds (GOG): add hashes, check the patterns still match uniquely.
+4. Other per-frame movement constants (velocity damping `1 − 0.01·[+0xE0]` at `22A37C`, the
+   "turning" flag) are approximations or thresholds that may differ slightly above 60 FPS.
